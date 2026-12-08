@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Breathhold - One Minute Left</title>
+<style>
+html,body{margin:0;height:100%;background:#060f22;overflow:hidden;-webkit-user-select:none;user-select:none}
+#wrap{position:fixed;inset:0;overflow:hidden}
+canvas{position:absolute;display:block;touch-action:none;outline:none;cursor:crosshair;transform-origin:50% 50%}
+#turn{position:fixed;left:0;right:0;top:10px;display:none;text-align:center;font:800 15px 'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif;color:#ffd23f;letter-spacing:.04em;pointer-events:none;transition:opacity .6s}
+#turn span{display:inline-block;padding:7px 14px;border-radius:999px;background:rgba(6,14,34,.8)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1280" height="720" tabindex="0" aria-label="Breathhold game"></canvas></div>
+<div id="turn"><span>&#8635; Turn your phone sideways to play</span></div>
+<script>
+'use strict';
+/* Breathhold - a game about the inner clock. Everything is drawn in code and every sound is synthesized with the Web Audio API. */
+const W = 1280, H = 720;
+const FONT = "'Segoe UI', 'Trebuchet MS', system-ui, -apple-system, Roboto, Arial, sans-serif";
+const COL = { navy:'#0d1b3d', mint:'#4ff0b9', mintD:'#2bc996', coral:'#ff5a4a', yellow:'#ffd23f', cream:'#f4f0e6', lilac:'#c9a2ff', sky:'#8fd8ff' };
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+let scale = 1, DPR = 1, rotated = false;
+const isTouchDevice = (navigator.maxTouchPoints || 0) > 0 || (window.matchMedia && matchMedia('(pointer: coarse)').matches);
+// Touch mode swaps keyboard prompts for tap prompts and enlarges small text. It turns on with a touch device or the first touch.
+let touchMode = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
+const turnEl = document.getElementById('turn');
+function fit() {
+  // On a phone held upright the 16:9 game would fill a quarter of the screen. Instead the canvas is turned 90 degrees
+  // so it fills the screen; the player turns the phone sideways (this also works with rotation lock on).
+  rotated = isTouchDevice && innerHeight > innerWidth * 1.1;
+  const aw = rotated ? innerHeight : innerWidth, ah = rotated ? innerWidth : innerHeight;
+  scale = Math.min(aw / W, ah / H);
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  const cw = Math.round(W * scale), ch = Math.round(H * scale);
+  cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
+  cv.style.left = Math.round((innerWidth - cw) / 2) + 'px'; cv.style.top = Math.round((innerHeight - ch) / 2) + 'px';
+  cv.style.transform = rotated ? 'rotate(90deg)' : 'none';
+  cv.width = Math.round(cw * DPR); cv.height = Math.round(ch * DPR);
+  turnEl.style.display = rotated ? 'block' : 'none';
+}
+addEventListener('resize', fit); addEventListener('orientationchange', () => setTimeout(fit, 120)); fit();
+
+const Q = new URLSearchParams(location.search);
+// Test-only: ?speed=N runs the simulation clock N times faster (used by the automated proof run). Default 1 = real time.
+const timeScale = Math.max(1, Math.min(10, +Q.get('speed') || 1));
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const AIR = 60, HARD_STOP = 75;
+
+/* ------------------------------------------------------------------ audio */
+const A = {
+  ctx: null, master: null, muted: false, amb: null, nextMod: 0,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+    try {
+      this.ctx = new C();
+      this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.75;
+      this.master.connect(this.ctx.destination);
+      // 7.3 s (not a round number) and its playback rate drifts at random, so the loop gives no steady period to count.
+      const len = Math.round(this.ctx.sampleRate * 7.3), buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = buf.getChannelData(0);
+      let last = 0; for (let i = 0; i < len; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; d[i] = last * 3.5; }
+      this.brown = buf;
+      const wbuf = this.ctx.createBuffer(1, this.ctx.sampleRate, this.ctx.sampleRate), wd = wbuf.getChannelData(0);
+      for (let i = 0; i < wd.length; i++) wd[i] = Math.random() * 2 - 1;
+      this.white = wbuf;
+      this.startAmbient();
+      this.musicOn(S.state !== 'dive');
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.75, this.ctx.currentTime, 0.05); },
+  startAmbient() {
+    const c = this.ctx, out = c.createGain(); out.gain.value = 0.0; out.connect(this.master);
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 260; lp.Q.value = 0.7; lp.connect(out);
+    const o1 = c.createOscillator(), o2 = c.createOscillator(), o3 = c.createOscillator();
+    o1.type = 'triangle'; o1.frequency.value = 55; o2.type = 'triangle'; o2.frequency.value = 82.6; o3.type = 'sine'; o3.frequency.value = 110.3;
+    const g3 = c.createGain(); g3.gain.value = 0.35; o3.connect(g3); g3.connect(lp);
+    o1.connect(lp); o2.connect(lp); o1.start(); o2.start(); o3.start();
+    const ns = c.createBufferSource(); ns.buffer = this.brown; ns.loop = true;
+    const nlp = c.createBiquadFilter(); nlp.type = 'lowpass'; nlp.frequency.value = 420;
+    const ng = c.createGain(); ng.gain.value = 0.5; ns.connect(nlp); nlp.connect(ng); ng.connect(out); ns.start();
+    out.gain.setTargetAtTime(0.09, c.currentTime, 1.5);
+    this.amb = { out, lp, o2, o3, nlp, ns };
+  },
+  // Irregular (non-periodic) modulation so the soundtrack never offers a countable beat.
+  update(mode) {
+    if (!this.ctx || !this.amb) return;
+    const now = this.ctx.currentTime; if (now < this.nextMod) return;
+    this.nextMod = now + rand(1.1, 3.9);
+    const storm = mode === 'storm';
+    this.amb.lp.frequency.setTargetAtTime(storm ? rand(320, 700) : rand(170, 380), now, rand(0.8, 2));
+    this.amb.nlp.frequency.setTargetAtTime(storm ? rand(500, 900) : rand(280, 520), now, 1.2);
+    this.amb.o2.frequency.setTargetAtTime(storm ? rand(77, 79) : rand(82.2, 83), now, 2);
+    this.amb.o3.frequency.setTargetAtTime(storm ? rand(116, 118) : rand(109.5, 110.8), now, 2);
+    this.amb.ns.playbackRate.setTargetAtTime(rand(0.78, 1.22), now, rand(0.6, 1.8));
+  },
+  tone(f, dur, type = 'sine', vol = 0.18, slide = null, delay = 0) {
+    if (!this.ctx) return; const c = this.ctx, t0 = c.currentTime + delay;
+    const o = c.createOscillator(), gn = c.createGain(); o.type = type; o.frequency.setValueAtTime(f, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
+    gn.gain.setValueAtTime(0.0001, t0); gn.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(gn); gn.connect(this.master); o.start(t0); o.stop(t0 + dur + 0.05);
+  },
+  noise(dur, f0, f1, vol = 0.2, q = 1.2, delay = 0) {
+    if (!this.ctx) return; const c = this.ctx, t0 = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.white;
+    const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = q; bp.frequency.setValueAtTime(f0, t0); bp.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.0001, t0); gn.gain.exponentialRampToValueAtTime(vol, t0 + 0.03); gn.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    s.connect(bp); bp.connect(gn); gn.connect(this.master); s.start(t0); s.stop(t0 + dur + 0.05);
+  },
+  catch(combo) {
+    const f = 520 * Math.pow(2, (combo - 1) * 3 / 12); this.tone(f, 0.12, 'sine', 0.16, f * 1.5);
+    if (combo >= 3) { this.tone(f * 1.5, 0.22, 'triangle', 0.07 + combo * 0.01, f * 2, 0.04); this.noise(0.18, 3000, 6000, 0.05, 2, 0.02); }
+  },
+  pearl() { [659, 880, 1319, 1760, 2093].forEach((f, i) => this.tone(f, 0.3, 'sine', 0.1, null, i * 0.045)); },
+  gold() { [784, 988, 1175, 1568].forEach((f, i) => this.tone(f, 0.22, 'triangle', 0.11, null, i * 0.05)); },
+  sting() { this.tone(180, 0.35, 'sawtooth', 0.07, 70); this.noise(0.25, 900, 200, 0.08, 3); },
+  splash() { this.noise(0.7, 2400, 300, 0.25, 0.8); this.tone(240, 0.4, 'sine', 0.08, 90); },
+  surface() { this.noise(0.9, 400, 3000, 0.22, 0.7); this.tone(330, 0.5, 'sine', 0.08, 660); },
+  tick() { this.tone(1800, 0.03, 'square', 0.025); },
+  good() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, 0.6, 'triangle', 0.1, null, i * 0.07)); },
+  bad() { [392, 349, 311, 262].forEach((f, i) => this.tone(f, 0.45, 'triangle', 0.1, null, i * 0.11)); },
+  click() { this.tone(900, 0.05, 'sine', 0.08, 1300); },
+  // Rank chords for the reveal stamp: a rising arpeggio for PERFECT / GREAT.
+  rank(level) {
+    if (level >= 2) { [523, 659, 784, 1047, 1319, 1568].forEach((f, i) => { this.tone(f, 0.9, 'triangle', 0.09, null, i * 0.06); this.tone(f * 2, 0.5, 'sine', 0.03, null, i * 0.06 + 0.02); }); this.noise(0.6, 4000, 9000, 0.05, 1.5, 0.3); }
+    else if (level === 1) [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, 0.7, 'triangle', 0.09, null, i * 0.07));
+    else if (level === 0) this.good(); else this.bad();
+  },
+  // A whale-song swoop when the whale breaks the surface.
+  whaleSong() { this.tone(220, 1.1, 'sine', 0.07, 520, 0.05); this.tone(330, 0.9, 'triangle', 0.035, 180, 0.55); },
+  /* Music: a soft synthesized marimba loop that plays ONLY on the title, brief, reveal and report screens.
+     It fades out the moment a dive starts, so dives stay beat-free (that rule is the experiment). */
+  mus: null, musStep: 0, musNext: 0,
+  musicOn(on) {
+    if (!this.ctx) return;
+    if (!this.mus) { this.mus = this.ctx.createGain(); this.mus.gain.value = 0; this.mus.connect(this.master); }
+    const now = this.ctx.currentTime;
+    this.mus.gain.cancelScheduledValues(now);
+    this.mus.gain.setTargetAtTime(on ? 1 : 0, now, on ? 0.6 : 0.08);
+    if (on && this.musNext < now) this.musNext = now + 0.15;
+  },
+  mallet(f, t0, vol) {
+    const c = this.ctx, o = c.createOscillator(), o2 = c.createOscillator(), gn = c.createGain(), g2 = c.createGain();
+    o.type = 'sine'; o.frequency.value = f; o2.type = 'sine'; o2.frequency.value = f * 4.01;
+    gn.gain.setValueAtTime(0.0001, t0); gn.gain.exponentialRampToValueAtTime(vol, t0 + 0.008); gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.9);
+    g2.gain.setValueAtTime(0.0001, t0); g2.gain.exponentialRampToValueAtTime(vol * 0.3, t0 + 0.004); g2.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.12);
+    o.connect(gn); o2.connect(g2); gn.connect(this.mus); g2.connect(this.mus);
+    o.start(t0); o2.start(t0); o.stop(t0 + 1); o2.stop(t0 + 0.2);
+  },
+  // Called every frame; schedules a little ahead. Does nothing during a dive.
+  musicTick(playing) {
+    if (!this.ctx || !this.mus || !playing) return;
+    const STEP = 0.24, now = this.ctx.currentTime;
+    // C major pentatonic, 4 bars of 8 steps; 0 = rest
+    const MEL = [72, 0, 76, 79, 0, 76, 74, 0,  72, 0, 69, 72, 0, 74, 76, 0,  79, 0, 81, 79, 0, 76, 74, 0,  76, 0, 74, 72, 0, 69, 72, 0];
+    const BASS = [48, 43, 45, 41];
+    while (this.musNext < now + 0.3) {
+      const s = this.musStep % 32, t0 = this.musNext;
+      if (MEL[s]) this.mallet(440 * Math.pow(2, (MEL[s] - 69) / 12), t0, 0.06);
+      if (s % 8 === 0) this.mallet(440 * Math.pow(2, (BASS[(s / 8) | 0] - 69) / 12), t0, 0.07);
+      this.musStep++; this.musNext += STEP;
+    }
+  }
+};
+
+/* ------------------------------------------------------------------ dives */
+const DIVES = [
+  { id: 'calm', load: 'calm', name: 'Calm Shallows', blurb: 'Slow krill drifting in clusters, and a pearl or two in the clams below. Your attention is free to keep track of time.',
+    rate: 1.1, maxK: 10, sp: [35, 70], gold: 0.06, jelly: 0, school: 0, flee: 0, cluster: [4.5, 7], pearls: 2, bg: ['#11607e', '#0b3557', '#071c36'] },
+  { id: 'storm', load: 'storm', name: 'Krill Storm', blurb: 'Fast swarms, golden flashes and stinging jellyfish. Your attention will be very busy.',
+    rate: 5.5, maxK: 34, sp: [120, 240], gold: 0.16, jelly: 5, school: 1, flee: 1, cluster: null, pearls: 0, bg: ['#33317a', '#181c52', '#0a0d2c'] },
+  { id: 'calm2', load: 'calm', name: 'Calm Shallows, again', blurb: 'The same quiet water as dive 1. Can your inner clock correct itself after the storm?',
+    rate: 1.1, maxK: 10, sp: [35, 70], gold: 0.06, jelly: 0, school: 0, flee: 0, cluster: [4.5, 7], pearls: 2, bg: ['#11607e', '#0b3557', '#071c36'] }
+];
+const MIN_VALID = 20; // dives shorter than this, over 60 s, or forced up are left out of the calm-vs-storm comparison
+const validDive = r => !r.over && !r.forced && r.t >= MIN_VALID;
+const PEARL_PTS = 10;
+const REVEAL_READY = 1.85; // seconds into the reveal before it can be dismissed (timeline animation ends at 1.7 s)
+
+/* ------------------------------------------------------------------ state */
+const S = { state: 'title', dive: 0, results: [], stateT: 0, total: 0, best: 0, revealT: 0, reportT: 0, shake: 0, flash: 0, rparts: [], stamped: false, tickNext: 0, copyMsg: '', copyT: -9 };
+try { S.best = +localStorage.getItem('breathhold_best') || 0; } catch (e) {}
+const whale = { x: W * 0.5, y: H * 0.56, vx: 0, vy: 0, face: 1, faceS: 1, wob: 0 };
+let D = null;
+const ptr = { x: W / 2, y: H / 2, down: false, active: false, type: 'mouse' };
+const keys = {};
+let btns = [];
+let realT = 0;
+const amb = { bubbles: [], dust: [], kelp: [], rocks: [] };
+for (let i = 0; i < 70; i++) amb.dust.push({ x: rand(0, W), y: rand(0, H), z: rand(0.3, 1), ph: rand(0, 6.28) });
+for (let i = 0; i < 16; i++) amb.kelp.push({ x: rand(0, W), h: rand(90, 230), ph: rand(0, 6.28), w: rand(5, 10), c: Math.random() < 0.5 ? '#0f5a4a' : '#13705a' });
+for (let i = 0; i < 9; i++) amb.rocks.push({ x: rand(-40, W + 40), r: rand(40, 110) });
+
+function startDive(i) {
+  const cfg = DIVES[i];
+  D = { cfg, t: 0, krill: [], jellies: [], parts: [], points: 0, caught: 0, spawned: 0, combo: 1, lastCatch: -9,
+    stun: 0, inv: 0, spawnAcc: 0, schoolT: rand(2, 4), hits: 0, gold: 0, sting: 0, clams: [], pearls: 0,
+    clusterT: cfg.cluster ? rand(2, 3.5) : 0, pearlAt: [], starter: 0.6 };
+  // Pearl times are random (one early, one mid-dive) so they never mark a fixed point on the hidden clock.
+  if (cfg.pearls) { D.pearlAt.push(rand(7, 24)); if (cfg.pearls > 1) D.pearlAt.push(rand(28, 46)); }
+  whale.x = W * 0.5; whale.y = H * 0.55; whale.vx = 0; whale.vy = 0;
+  for (let j = 0; j < cfg.jelly; j++) {
+    let x, y; do { x = rand(120, W - 120); y = rand(170, H - 120); } while (Math.hypot(x - whale.x, y - whale.y) < 230);
+    D.jellies.push({ x, y, vx: rand(-55, 55), vy: rand(-35, 35), r: rand(20, 28), ph: rand(0, 6.28) });
+  }
+  for (let j = 0; j < (cfg.load === 'calm' ? 6 : 10); j++) spawnKrill(true);
+  setState('dive');
+  A.splash();
+}
+function setState(s) { S.state = s; S.stateT = 0; btns = []; if (A.ctx) A.musicOn(s !== 'dive'); }
+
+function spawnKrill(initial, gold) {
+  const c = D.cfg;
+  gold = gold === undefined ? Math.random() < c.gold : gold;
+  let k;
+  if (gold) {
+    k = { x: rand(120, W - 120), y: rand(160, H - 110), vx: rand(-25, 25), vy: rand(-15, 15), gold: true, life: c.load === 'storm' ? 1.7 : 3.2, ph: rand(0, 6.28) };
+  } else if (initial) {
+    k = { x: rand(80, W - 80), y: rand(150, H - 90), vx: 0, vy: 0, gold: false, ph: rand(0, 6.28) };
+    const a = rand(0, 6.28), s = rand(c.sp[0], c.sp[1]); k.vx = Math.cos(a) * s; k.vy = Math.sin(a) * s * 0.5;
+  } else {
+    const side = Math.random() < 0.5 ? -1 : 1, s = rand(c.sp[0], c.sp[1]);
+    k = { x: side < 0 ? -20 : W + 20, y: rand(150, H - 90), vx: -side * s, vy: rand(-0.3, 0.3) * s, gold: false, ph: rand(0, 6.28) };
+  }
+  D.krill.push(k); D.spawned++;
+}
+function spawnSchool() {
+  const side = Math.random() < 0.5 ? -1 : 1, y0 = rand(170, H - 140), n = 6 + (Math.random() * 6 | 0), s = rand(170, 250), curve = rand(-60, 60);
+  for (let i = 0; i < n; i++) {
+    D.krill.push({ x: (side < 0 ? -20 : W + 20) + side * i * 26, y: y0 + Math.sin(i * 0.7) * 22, vx: -side * s, vy: curve * 0.3, gold: false, ph: i * 0.6 });
+    D.spawned++;
+  }
+}
+// Calm water: a small, slow, loose cluster drifts in from one side. Catching it in one pass builds a combo.
+function spawnCluster() {
+  const side = Math.random() < 0.5 ? -1 : 1, y0 = rand(190, H - 150), n = 4 + (Math.random() * 3 | 0), s = rand(45, 70), vy = rand(-10, 10);
+  for (let i = 0; i < n; i++) {
+    D.krill.push({ x: (side < 0 ? -20 : W + 20) + side * rand(0, 70), y: y0 + rand(-45, 45), vx: -side * s * rand(0.9, 1.1), vy, gold: false, ph: rand(0, 6.28) });
+    D.spawned++;
+  }
+}
+// A short line of krill right in front of the whale about 0.6 s into every dive, so the first catch and combo land in the first seconds.
+function spawnStarter() {
+  const dir = whale.x > W - 340 ? -1 : 1;
+  for (let i = 0; i < 5; i++) {
+    D.krill.push({ x: whale.x + dir * (95 + i * 36), y: whale.y + Math.sin(i * 1.1) * 14, vx: -dir * 18, vy: 0, gold: false, ph: rand(0, 6.28) });
+    D.spawned++;
+  }
+}
+function spawnClam() {
+  let x, n = 0; do { x = rand(490, W - 340); } while (Math.abs(x - whale.x) < 160 && ++n < 20);
+  D.clams.push({ x, y: H - 62, t: 0, life: 8, open: 0, taken: false });
+}
+
+function surface(forced) {
+  if (S.state !== 'dive') return;
+  const t = D.t, over = t > AIR;
+  const mult = over ? 0 : 1 + 2 * Math.pow(Math.max(0, t - 20) / 40, 2);
+  const score = Math.round(D.points * mult);
+  S.results.push({ dive: S.dive + 1, id: D.cfg.id, load: D.cfg.load, name: D.cfg.name, t, over, forced: !!forced, points: D.points, mult, score,
+    caught: D.caught, spawned: D.spawned, acc: D.spawned ? D.caught / D.spawned : 0, hits: D.hits, gold: D.gold, pearls: D.pearls });
+  S.results[S.results.length - 1].valid = validDive(S.results[S.results.length - 1]);
+  S.total += score;
+  S.surfX = whale.x;
+  S.stamped = false; S.tickNext = 0; S.rparts = []; S.flash = 0;
+  setState('reveal');
+  A.surface(); A.whaleSong();
+  bubble(whale.x, whale.y, 18);
+}
+
+function primary() {
+  A.click();
+  if (S.state === 'title') { S.dive = 0; S.results = []; S.total = 0; startDive(0); }
+  else if (S.state === 'brief') { if (S.stateT > 0.35) startDive(S.dive); }
+  else if (S.state === 'dive') { if (D.t > 0.8) surface(false); }
+  // The result timeline animates until 1.7 s; only after it (when NEXT DIVE appears) can the reveal be left.
+  else if (S.state === 'reveal') { if (S.stateT > REVEAL_READY) nextFromReveal(); }
+  else if (S.state === 'report') { if (S.stateT > 1.2) { S.dive = 0; S.results = []; S.total = 0; setState('brief'); } }
+}
+function nextFromReveal() {
+  if (S.dive < DIVES.length - 1) { S.dive++; setState('brief'); }
+  else {
+    if (S.total > S.best) { S.best = S.total; S.newBest = true; try { localStorage.setItem('breathhold_best', S.best); } catch (e) {} } else S.newBest = false;
+    setState('report');
+  }
+}
+
+/* ------------------------------------------------------------------ input */
+function toLocal(e) {
+  const r = cv.getBoundingClientRect();
+  // Turned canvas (phone held upright): game x runs down the screen and game y runs right-to-left.
+  if (rotated) return { x: (e.clientY - r.top) / r.height * W, y: (r.right - e.clientX) / r.width * H };
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'enter'].includes(k)) e.preventDefault();
+  keys[k] = true; if (e.repeat) return;
+  touchMode = false;
+  A.init();
+  if (k === ' ' || k === 'enter') primary();
+  else if (k === 'm') A.setMuted(!A.muted);
+  else if (k === 'r' && S.state === 'report') primary();
+  else if (k === 'c' && S.state === 'report') copyResult();
+  if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) ptr.active = false;
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+cv.addEventListener('pointerdown', e => {
+  A.init(); cv.focus();
+  if (e.pointerType === 'touch' || e.pointerType === 'pen') touchMode = true; else if (e.pointerType === 'mouse') touchMode = false;
+  turnEl.style.opacity = '0';
+  const p = toLocal(e); ptr.x = p.x; ptr.y = p.y; ptr.down = true; ptr.type = e.pointerType;
+  for (const b of btns) if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.act(); return; }
+  if (S.state === 'dive') ptr.active = true;
+  else if (S.state === 'title') primary();
+});
+cv.addEventListener('pointermove', e => {
+  const p = toLocal(e); ptr.x = p.x; ptr.y = p.y;
+  if (S.state === 'dive' && (e.pointerType === 'mouse' || ptr.down)) ptr.active = true;
+});
+addEventListener('pointerup', () => { ptr.down = false; if (ptr.type !== 'mouse') ptr.active = false; });
+cv.addEventListener('pointerleave', () => { if (ptr.type === 'mouse') ptr.active = false; });
+
+/* ------------------------------------------------------------------ update */
+function updateWhale(dt, stunned) {
+  let kx = (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
+  let ky = (keys['arrowdown'] || keys['s'] ? 1 : 0) - (keys['arrowup'] || keys['w'] ? 1 : 0);
+  let tvx = 0, tvy = 0, rate = 2.2;
+  if (!stunned) {
+    if (kx || ky) { const m = Math.hypot(kx, ky); tvx = kx / m * 430; tvy = ky / m * 430; rate = 6; }
+    else if (ptr.active) {
+      const dx = ptr.x - whale.x, dy = ptr.y - whale.y, d = Math.hypot(dx, dy);
+      if (d > 8) { const sp = Math.min(470, d * 4.2); tvx = dx / d * sp; tvy = dy / d * sp; rate = 7; }
+    }
+  }
+  const k = Math.min(1, dt * rate);
+  whale.vx += (tvx - whale.vx) * k; whale.vy += (tvy - whale.vy) * k;
+  whale.x = clamp(whale.x + whale.vx * dt, 60, W - 60);
+  whale.y = clamp(whale.y + whale.vy * dt, 120, H - 50);
+  if (Math.abs(whale.vx) > 25) whale.face = Math.sign(whale.vx);
+  // flip quickly and never thinner than half width, so the whale never shows as a sliver
+  if (Math.sign(whale.faceS) !== whale.face && Math.abs(whale.faceS) < 0.5) whale.faceS = 0.5 * whale.face;
+  whale.faceS += (whale.face - whale.faceS) * Math.min(1, dt * 16);
+}
+
+function updateDive(dt) {
+  const c = D.cfg;
+  D.t += dt;
+  if (D.t >= HARD_STOP) { surface(true); return; }
+  if (D.starter && D.t >= D.starter) { D.starter = 0; spawnStarter(); }
+  D.stun = Math.max(0, D.stun - dt); D.inv = Math.max(0, D.inv - dt);
+  updateWhale(dt, D.stun > 0);
+  whale.wob = D.stun > 0 ? Math.sin(realT * 40) * 0.25 : 0;
+  // spawning
+  if (D.krill.length < c.maxK) { D.spawnAcc += c.rate * dt * rand(0.4, 1.6); while (D.spawnAcc >= 1) { D.spawnAcc -= 1; spawnKrill(false); } }
+  if (c.school) { D.schoolT -= dt; if (D.schoolT <= 0) { D.schoolT = rand(2.2, 5.5); spawnSchool(); } }
+  if (c.cluster) { D.clusterT -= dt; if (D.clusterT <= 0) { D.clusterT = rand(c.cluster[0], c.cluster[1]); if (D.krill.length < c.maxK + 4) spawnCluster(); } }
+  if (Math.random() < c.gold * dt * 2.2) spawnKrill(false, true);
+  D.sting = Math.max(0, D.sting - dt);
+  // clams: open slowly, hold a pearl for a few seconds, then close
+  if (D.pearlAt.length && D.t >= D.pearlAt[0]) { D.pearlAt.shift(); spawnClam(); }
+  for (let i = D.clams.length - 1; i >= 0; i--) {
+    const cl = D.clams[i]; cl.t += dt;
+    cl.open = cl.taken ? Math.max(0, cl.open - dt * 2) : cl.t < 0.8 ? cl.t / 0.8 : cl.t > cl.life - 0.8 ? Math.max(0, (cl.life - cl.t) / 0.8) : 1;
+    if (!cl.taken && cl.open > 0.6 && Math.hypot(cl.x - whale.x, cl.y - 14 - whale.y) < 52 && D.stun <= 0) {
+      cl.taken = true; D.points += PEARL_PTS; D.pearls++;
+      burst(cl.x, cl.y - 14, '#fff6e0', 18, 200); ring(cl.x, cl.y - 14, '255,246,224', 70);
+      D.parts.push({ type: 'text', x: cl.x, y: cl.y - 50, vx: 0, vy: -45, life: 1.1, max: 1.1, text: '+' + PEARL_PTS + ' PEARL!', col: '#fff6e0', size: 26 });
+      A.pearl();
+    }
+    if ((!cl.taken && cl.t > cl.life) || (cl.taken && cl.open <= 0)) D.clams.splice(i, 1);
+  }
+  // krill
+  const mx = whale.x + whale.faceS * 34, my = whale.y + 4;
+  for (let i = D.krill.length - 1; i >= 0; i--) {
+    const k = D.krill[i]; k.ph += dt * 9;
+    if (c.flee && !k.gold) {
+      const dx = k.x - whale.x, dy = k.y - whale.y, d = Math.hypot(dx, dy);
+      if (d < 150 && d > 1) { k.vx += dx / d * 260 * dt; k.vy += dy / d * 260 * dt; }
+    }
+    k.x += k.vx * dt; k.y += k.vy * dt + Math.sin(k.ph * 0.5) * 18 * dt;
+    if (k.y < 140) k.vy = Math.abs(k.vy) + 5; if (k.y > H - 70) k.vy = -Math.abs(k.vy) - 5;
+    if (k.gold) { k.life -= dt; if (k.life <= 0) { burst(k.x, k.y, COL.yellow, 6, 60); D.krill.splice(i, 1); continue; } }
+    const dm = Math.hypot(k.x - mx, k.y - my), db = Math.hypot(k.x - whale.x, k.y - whale.y);
+    if ((dm < 30 || db < 34) && D.stun <= 0) {
+      D.combo = (D.t - D.lastCatch < 1.1) ? Math.min(5, D.combo + 1) : 1; D.lastCatch = D.t;
+      const val = (k.gold ? 5 : 1) * D.combo; D.points += val; D.caught++; if (k.gold) D.gold++;
+      burst(k.x, k.y, k.gold ? COL.yellow : COL.coral, k.gold ? 14 : 7 + (D.combo >= 3 ? D.combo * 2 : 0), k.gold ? 160 : 90 + D.combo * 15);
+      if (D.combo >= 3 || k.gold) ring(k.x, k.y, k.gold ? '255,210,63' : '255,226,110', 40 + D.combo * 12);
+      D.parts.push({ type: 'text', x: k.x, y: k.y - 10, vx: 0, vy: -50, life: 0.9, max: 0.9, text: '+' + val + (D.combo > 1 ? '  x' + D.combo : ''), col: k.gold || D.combo >= 3 ? COL.yellow : COL.cream, size: 20 + (D.combo >= 3 ? (D.combo - 2) * 4 : 0) });
+      if (k.gold) A.gold(); else A.catch(D.combo);
+      D.krill.splice(i, 1); continue;
+    }
+    if (k.x < -80 || k.x > W + 80) D.krill.splice(i, 1);
+  }
+  // jellies
+  for (const j of D.jellies) {
+    j.ph += dt * 2.3; j.x += j.vx * dt; j.y += j.vy * dt + Math.sin(j.ph) * 14 * dt;
+    if (j.x < 60 || j.x > W - 60) j.vx *= -1; if (j.y < 160 || j.y > H - 90) j.vy *= -1;
+    j.x = clamp(j.x, 60, W - 60); j.y = clamp(j.y, 160, H - 90);
+    if (D.inv <= 0 && Math.hypot(j.x - whale.x, j.y - whale.y) < 34 + j.r) {
+      D.stun = 0.75; D.inv = 1.8; D.hits++; D.combo = 1; const lost = Math.min(D.points, 6); D.points -= lost;
+      A.sting(); burst(whale.x, whale.y, COL.lilac, 16, 180); S.shake = 0.35; D.sting = 0.6;
+      if (lost) D.parts.push({ type: 'text', x: whale.x, y: whale.y - 40, vx: 0, vy: -40, life: 1.1, max: 1.1, text: '-' + lost + ' stung!', col: COL.lilac });
+      const dx = whale.x - j.x, dy = whale.y - j.y, d = Math.hypot(dx, dy) || 1; whale.vx = dx / d * 320; whale.vy = dy / d * 320;
+    }
+  }
+  if (Math.random() < dt * 1.4) bubble(whale.x + whale.faceS * 18, whale.y - 26, 1);
+  updateParts(D.parts, dt);
+}
+
+function burst(x, y, col, n, sp) {
+  for (let i = 0; i < n; i++) { const a = rand(0, 6.28), s = rand(0.3, 1) * sp; D.parts.push({ type: 'spark', x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.3, 0.7), max: 0.7, col, size: rand(2, 4) }); }
+}
+function ring(x, y, rgb, rmax) { D.parts.push({ type: 'ring', x, y, vx: 0, vy: 0, life: 0.45, max: 0.45, rgb, rmax }); }
+function bubble(x, y, n) { for (let i = 0; i < n; i++) amb.bubbles.push({ x: x + rand(-6, 6), y, r: rand(2, 6), vy: rand(-70, -40), ph: rand(0, 6.28) }); }
+function updateParts(arr, dt) {
+  for (let i = arr.length - 1; i >= 0; i--) { const p = arr[i]; p.life -= dt; if (p.life <= 0) { arr.splice(i, 1); continue; } p.x += p.vx * dt; p.y += p.vy * dt; if (p.type === 'spark') { p.vx *= 0.92; p.vy *= 0.92; } }
+}
+function updateAmbient(dt) {
+  for (let i = amb.bubbles.length - 1; i >= 0; i--) { const b = amb.bubbles[i]; b.ph += dt * 3; b.y += b.vy * dt; b.x += Math.sin(b.ph) * 12 * dt; if (b.y < -10) amb.bubbles.splice(i, 1); }
+  if (Math.random() < dt * 3) bubble(rand(0, W), H + 5, 1);
+  for (const d of amb.dust) { d.y -= 6 * d.z * dt; d.x += Math.sin(realT * 0.3 + d.ph) * 4 * dt; if (d.y < 0) { d.y = H; d.x = rand(0, W); } }
+}
+
+/* ------------------------------------------------------------------ drawing helpers */
+function rr(x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+// On touch devices the game is usually shown at about half size, so small text is enlarged to stay readable.
+const fsz = size => touchMode && size < 20 ? Math.round(size * 1.3 + 1) : size;
+function txt(s, x, y, size, col, align = 'left', weight = 700, base = 'alphabetic') { g.font = weight + ' ' + fsz(size) + 'px ' + FONT; g.fillStyle = col; g.textAlign = align; g.textBaseline = base; g.fillText(s, x, y); }
+function wrap(s, x, y, maxW, lh, size, col, weight = 500, align = 'left') {
+  if (fsz(size) !== size) { lh = lh * fsz(size) / size; size = fsz(size); }
+  g.font = weight + ' ' + size + 'px ' + FONT; g.fillStyle = col; g.textAlign = align; g.textBaseline = 'alphabetic';
+  const words = s.split(' '); let line = '';
+  for (const w of words) { const test = line ? line + ' ' + w : w; if (g.measureText(test).width > maxW && line) { g.fillText(line, x, y); y += lh; line = w; } else line = test; }
+  if (line) { g.fillText(line, x, y); y += lh; } return y;
+}
+const PRESS = () => touchMode ? null : 'SPACE / click'; // button hint line; touch players just tap the button
+function button(label, x, y, w, h, act, col = COL.coral, sub) {
+  const hov = ptr.x >= x && ptr.x <= x + w && ptr.y >= y && ptr.y <= y + h;
+  g.save(); g.fillStyle = 'rgba(0,0,0,0.28)'; rr(x, y + 5, w, h, h / 2); g.fill();
+  g.fillStyle = col; rr(x, y + (hov ? 1 : 0), w, h, h / 2); g.fill();
+  if (hov) { g.strokeStyle = COL.cream; g.lineWidth = 3; g.stroke(); }
+  txt(label, x + w / 2, y + h / 2 + (sub ? -7 : 1) + (hov ? 1 : 0), h >= 80 ? 32 : 24, COL.navy, 'center', 800, 'middle');
+  if (sub) txt(sub, x + w / 2, y + h / 2 + 16, 14, 'rgba(13,27,61,0.75)', 'center', 700, 'middle');
+  g.restore(); btns.push({ x, y, w, h, act });
+}
+function keycap(label, x, y) {
+  g.font = '800 15px ' + FONT; const w = Math.max(30, g.measureText(label).width + 16);
+  g.fillStyle = 'rgba(244,240,230,0.14)'; rr(x, y - 15, w, 28, 7); g.fill();
+  g.strokeStyle = 'rgba(244,240,230,0.45)'; g.lineWidth = 1.5; g.stroke();
+  txt(label, x + w / 2, y, 15, COL.cream, 'center', 800, 'middle'); return x + w + 8;
+}
+
+function drawWhale(x, y, face, s, t, wob, alpha = 1) {
+  g.save(); g.translate(x, y); g.rotate(wob + clamp(whale.vy / 1600, -0.25, 0.25) * Math.sign(face || 1)); g.scale(s * Math.sign(face || 1) * Math.max(0.5, Math.abs(face)), s);
+  g.globalAlpha = alpha;
+  const tail = Math.sin(t * 5) * 0.18;
+  // flukes
+  g.save(); g.translate(-50, -36); g.rotate(tail);
+  g.fillStyle = COL.mint;
+  g.beginPath(); g.ellipse(-10, -12, 17, 7, -0.95, 0, 6.29); g.fill();
+  g.beginPath(); g.ellipse(-16, 2, 17, 7, 0.35, 0, 6.29); g.fill();
+  g.restore();
+  // body
+  g.fillStyle = COL.mint;
+  g.beginPath(); g.moveTo(47, 4);
+  g.bezierCurveTo(49, -28, 10, -36, -14, -22);
+  g.bezierCurveTo(-30, -14, -40, -22, -52, -40);
+  g.bezierCurveTo(-48, -20, -42, 0, -24, 14);
+  g.bezierCurveTo(-6, 30, 38, 32, 47, 4);
+  g.closePath(); g.fill();
+  // belly
+  g.save(); g.clip(); g.fillStyle = 'rgba(244,240,230,0.85)'; g.beginPath(); g.ellipse(14, 26, 38, 14, -0.05, 0, 6.29); g.fill(); g.restore();
+  // fin
+  g.fillStyle = COL.mintD; g.beginPath(); g.ellipse(6, 18, 12, 6, 0.7 + Math.sin(t * 5 + 1) * 0.2, 0, 6.29); g.fill();
+  // eye + cheek
+  g.fillStyle = COL.navy; g.beginPath(); g.arc(27, -5, 4.6, 0, 6.29); g.fill();
+  g.fillStyle = COL.cream; g.beginPath(); g.arc(28.4, -6.6, 1.5, 0, 6.29); g.fill();
+  g.fillStyle = 'rgba(255,90,74,0.55)'; g.beginPath(); g.ellipse(33, 5, 5, 3, 0, 0, 6.29); g.fill();
+  // smile
+  g.strokeStyle = COL.navy; g.lineWidth = 2; g.lineCap = 'round'; g.beginPath(); g.arc(38, 6, 6, 0.3, 1.4); g.stroke();
+  g.restore();
+}
+function glow(x, y, r, rgb, a) { const rg = g.createRadialGradient(x, y, 0, x, y, r); rg.addColorStop(0, 'rgba(' + rgb + ',' + a + ')'); rg.addColorStop(1, 'rgba(' + rgb + ',0)'); g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.29); g.fill(); }
+function drawKrill(k) {
+  g.save(); g.translate(k.x, k.y); g.scale(k.vx < 0 ? -1.3 : 1.3, 1.3);
+  if (k.gold) {
+    const blink = k.life < 0.6 ? (Math.sin(k.ph * 3) > 0 ? 1 : 0.35) : 1;
+    g.globalAlpha = blink;
+    glow(0, 0, 26 + Math.sin(k.ph) * 3, '255,226,110', 0.6);
+    g.fillStyle = COL.yellow; g.beginPath(); g.ellipse(0, 0, 11, 5, 0, 0, 6.29); g.fill();
+    g.strokeStyle = COL.cream; g.lineWidth = 2; g.beginPath();
+    for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + k.ph * 0.2; g.moveTo(Math.cos(a) * 14, Math.sin(a) * 14); g.lineTo(Math.cos(a) * 20, Math.sin(a) * 20); } g.stroke();
+  } else {
+    glow(0, 0, 15, '255,140,120', 0.35);
+    g.strokeStyle = '#ffb3a8'; g.lineWidth = 1.2; g.beginPath();
+    for (let i = 0; i < 4; i++) { const lx = -4 + i * 3; g.moveTo(lx, 2); g.lineTo(lx - 2 + Math.sin(k.ph + i) * 2, 7); } g.stroke();
+    g.fillStyle = '#ff7a6b'; g.beginPath(); g.ellipse(0, 0, 8, 3.4, 0, 0, 6.29); g.fill();
+    g.fillStyle = COL.navy; g.beginPath(); g.arc(5.5, -1, 1.1, 0, 6.29); g.fill();
+  }
+  g.restore();
+}
+function drawJelly(j) {
+  g.save(); g.translate(j.x, j.y); const p = 1 + Math.sin(j.ph * 2) * 0.08;
+  g.strokeStyle = 'rgba(201,162,255,0.6)'; g.lineWidth = 2.2; g.lineCap = 'round';
+  for (let i = 0; i < 5; i++) { const tx = (-0.6 + i * 0.3) * j.r; g.beginPath(); g.moveTo(tx, 2);
+    for (let s = 1; s <= 6; s++) g.lineTo(tx + Math.sin(j.ph * 1.5 + s * 0.8 + i) * 5, 2 + s * j.r * 0.33); g.stroke(); }
+  g.fillStyle = 'rgba(201,162,255,0.18)'; g.beginPath(); g.arc(0, 0, j.r * 1.6, 0, 6.29); g.fill();
+  g.fillStyle = 'rgba(201,162,255,0.75)'; g.beginPath(); g.ellipse(0, 0, j.r * p, j.r * 0.85 / p, 0, Math.PI, 0); g.closePath(); g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.35)'; g.beginPath(); g.ellipse(-j.r * 0.35, -j.r * 0.45, j.r * 0.22, j.r * 0.12, -0.5, 0, 6.29); g.fill();
+  g.restore();
+}
+function drawClam(cl) {
+  g.save(); g.translate(cl.x, cl.y);
+  const o = cl.open, pear = !cl.taken && o > 0.25;
+  if (pear) glow(0, -14, 46 + Math.sin(realT * 3.1) * 5, '255,246,224', 0.45 * o);
+  // bottom shell
+  g.fillStyle = '#b98be8'; g.beginPath(); g.ellipse(0, 0, 34, 13, 0, 0, Math.PI); g.closePath(); g.fill();
+  g.strokeStyle = 'rgba(13,27,61,0.35)'; g.lineWidth = 1.5;
+  for (let i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(i * 6, 1); g.lineTo(i * 12, 11); g.stroke(); }
+  if (pear) { g.fillStyle = '#fff6e0'; g.beginPath(); g.arc(0, -9, 9, 0, 6.29); g.fill(); g.fillStyle = 'rgba(255,255,255,0.9)'; g.beginPath(); g.arc(-3, -12, 3, 0, 6.29); g.fill(); }
+  // top shell, hinged at the back
+  g.save(); g.translate(-30, 0); g.rotate(-0.9 * o); g.translate(30, 0);
+  g.fillStyle = '#c9a2ff'; g.beginPath(); g.ellipse(0, 0, 34, 15, 0, Math.PI, 0); g.closePath(); g.fill();
+  for (let i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(i * 6, -1); g.lineTo(i * 12, -13); g.stroke(); }
+  g.restore();
+  g.restore();
+}
+function drawOcean(bg, dim) {
+  const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, bg[0]); gr.addColorStop(0.55, bg[1]); gr.addColorStop(1, bg[2]);
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  // light rays: irregular sway (sum of incommensurate sines, no countable period)
+  g.save(); g.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 6; i++) {
+    const x0 = 120 + i * 210 + Math.sin(realT * 0.23 + i * 1.7) * 40 + Math.sin(realT * 0.071 + i) * 30;
+    const w0 = 50 + (i % 3) * 25, sk = 180 + Math.sin(realT * 0.13 + i) * 40;
+    const lg = g.createLinearGradient(0, 0, 0, H * 0.85); lg.addColorStop(0, 'rgba(180,240,255,0.10)'); lg.addColorStop(1, 'rgba(180,240,255,0)');
+    g.fillStyle = lg; g.beginPath(); g.moveTo(x0, 0); g.lineTo(x0 + w0, 0); g.lineTo(x0 + w0 + sk + 60, H * 0.85); g.lineTo(x0 + sk - 30, H * 0.85); g.closePath(); g.fill();
+  }
+  g.restore();
+  // dust
+  for (const d of amb.dust) { g.fillStyle = 'rgba(220,245,255,' + (0.12 + d.z * 0.25) + ')'; g.fillRect(d.x, d.y, 1.5 * d.z + 0.5, 1.5 * d.z + 0.5); }
+  // seafloor
+  g.fillStyle = 'rgba(4,14,30,0.8)';
+  for (const r of amb.rocks) { g.beginPath(); g.ellipse(r.x, H + 10, r.r * 1.4, r.r * 0.55, 0, Math.PI, 0); g.fill(); }
+  for (const k of amb.kelp) {
+    g.strokeStyle = k.c; g.lineWidth = k.w; g.lineCap = 'round'; g.beginPath(); g.moveTo(k.x, H + 5);
+    for (let s = 1; s <= 8; s++) { const yy = H + 5 - k.h * s / 8; g.lineTo(k.x + Math.sin(realT * 0.9 + k.ph + s * 0.5) * s * 2.2, yy); } g.stroke();
+  }
+  // bubbles
+  g.strokeStyle = 'rgba(220,245,255,0.45)'; g.lineWidth = 1.4;
+  for (const b of amb.bubbles) { g.beginPath(); g.arc(b.x, b.y, b.r, 0, 6.29); g.stroke(); }
+  if (dim) { g.fillStyle = 'rgba(6,12,30,' + dim + ')'; g.fillRect(0, 0, W, H); }
+}
+function muteIcon() {
+  const x = W - 54, y = 14, w = 40, h = 40;
+  g.fillStyle = 'rgba(244,240,230,0.12)'; rr(x, y, w, h, 10); g.fill();
+  g.fillStyle = COL.cream; g.beginPath(); g.moveTo(x + 10, y + 16); g.lineTo(x + 16, y + 16); g.lineTo(x + 23, y + 10); g.lineTo(x + 23, y + 30); g.lineTo(x + 16, y + 24); g.lineTo(x + 10, y + 24); g.closePath(); g.fill();
+  g.strokeStyle = A.muted ? COL.coral : COL.cream; g.lineWidth = 2.2; g.beginPath();
+  if (A.muted) { g.moveTo(x + 27, y + 14); g.lineTo(x + 34, y + 26); g.moveTo(x + 34, y + 14); g.lineTo(x + 27, y + 26); }
+  else { g.arc(x + 24, y + 20, 7, -0.8, 0.8); g.moveTo(x + 30, y + 11); g.arc(x + 24, y + 20, 11, -0.85, 0.85); }
+  g.stroke(); btns.push({ x, y, w, h, act: () => { A.init(); A.setMuted(!A.muted); } });
+}
+
+/* ------------------------------------------------------------------ screens */
+function drawTitle() {
+  drawOcean(DIVES[0].bg, 0.15);
+  const t = realT;
+  drawWhale(W * 0.5 + Math.sin(t * 0.5) * 220, 420 + Math.sin(t * 0.9) * 14, Math.cos(t * 0.5) >= 0 ? 1 : -1, 1.6, t, 0);
+  if (Math.random() < 0.05) bubble(W * 0.5 + Math.sin(t * 0.5) * 220, 380, 1);
+  txt('ONE MINUTE LEFT', W / 2, 92, 22, COL.yellow, 'center', 800);
+  txt('BREATHHOLD', W / 2, 178, 96, COL.cream, 'center', 900);
+  txt('You have exactly one minute of air. There is no clock. Trust your head.', W / 2, 228, 25, COL.mint, 'center', 700);
+  wrap('Catch krill, then surface as close to 60 seconds as you dare. A second too late and the catch is lost.', W / 2, 264, touchMode ? 820 : 1120, 28, 19, 'rgba(244,240,230,0.85)', 500, 'center');
+  // controls card
+  g.fillStyle = 'rgba(6,14,34,0.62)'; rr(W / 2 - 330, 560, 660, 118, 18); g.fill();
+  if (touchMode) {
+    txt('Drag your finger to swim', W / 2, 604, 24, COL.cream, 'center', 800);
+    txt('Tap SURFACE to come up for air', W / 2, 648, 24, COL.cream, 'center', 800);
+  } else {
+    let x = W / 2 - 300; const y1 = 594;
+    txt('Swim', x, y1 + 6, 17, COL.cream, 'left', 700); x += 70;
+    x = keycap('Mouse / Touch', x, y1); txt('or', x, y1 + 6, 15, 'rgba(244,240,230,0.7)', 'left', 600); x += 26; x = keycap('W A S D', x, y1); x = keycap('Arrows', x, y1);
+    x = W / 2 - 300; const y2 = 640;
+    txt('Surface', x, y2 + 6, 17, COL.cream, 'left', 700); x += 70; x = keycap('SPACE', x, y2); txt('or tap SURFACE', x, y2 + 6, 15, 'rgba(244,240,230,0.7)', 'left', 600); x += 128;
+    txt('Mute', x + 10, y2 + 6, 17, COL.cream, 'left', 700); keycap('M', x + 60, y2);
+  }
+  const pulse = 0.78 + 0.22 * Math.sin(t * 4);
+  txt(touchMode ? 'Tap anywhere to dive' : 'Click or press SPACE to dive', W / 2, 536, touchMode ? 34 : 26, 'rgba(255,210,63,' + pulse + ')', 'center', 800);
+  if (S.best) txt('Best: ' + S.best, W - 24, H - 18, 16, 'rgba(244,240,230,0.7)', 'right', 700);
+  txt('3 dives · about 3 minutes', 24, H - 18, 16, 'rgba(244,240,230,0.7)', 'left', 600);
+}
+
+function drawBrief() {
+  const c = DIVES[S.dive];
+  drawOcean(c.bg, 0.25);
+  drawWhale(W / 2 + 330 + Math.sin(realT * 0.8) * 30, 590, 1, 1.2, realT, 0);
+  const a = ease(S.stateT * 3);
+  g.save(); g.globalAlpha = a; g.translate(0, (1 - a) * 20);
+  g.fillStyle = 'rgba(6,14,34,0.78)'; rr(W / 2 - 360, 120, 720, 330, 24); g.fill();
+  g.strokeStyle = c.load === 'storm' ? COL.coral : COL.mint; g.lineWidth = 3; g.stroke();
+  txt('DIVE ' + (S.dive + 1) + ' OF ' + DIVES.length, W / 2, 172, 18, COL.yellow, 'center', 800);
+  txt(c.name, W / 2, 228, 46, COL.cream, 'center', 900);
+  const tag = c.load === 'storm' ? 'HIGH ATTENTION LOAD' : 'LOW ATTENTION LOAD';
+  g.font = '800 14px ' + FONT; const tw = g.measureText(tag).width + 26;
+  g.fillStyle = c.load === 'storm' ? COL.coral : COL.mint; rr(W / 2 - tw / 2, 246, tw, 28, 14); g.fill();
+  txt(tag, W / 2, 261, 14, COL.navy, 'center', 800, 'middle');
+  wrap(c.blurb, W / 2, 308, 620, 29, 21, 'rgba(244,240,230,0.9)', 600, 'center');
+  txt('You have one minute of air. Surface before it runs out.', W / 2, 412, 20, COL.mint, 'center', 700);
+  g.restore();
+  button('DIVE', W / 2 - 110, 466, 220, 62, () => primary(), COL.yellow, PRESS());
+  if (S.results.length) {
+    const r = S.results[S.results.length - 1];
+    txt('Last dive: ' + r.t.toFixed(1) + ' s held, ' + (r.over ? 'over by ' + (r.t - AIR).toFixed(1) + ' s' : (AIR - r.t).toFixed(1) + ' s early'), W / 2, 100, 17, 'rgba(244,240,230,0.75)', 'center', 600);
+  }
+}
+
+function drawDive() {
+  const c = D.cfg;
+  g.save();
+  if (S.shake > 0) { const m = 14 * S.shake / 0.35; g.translate(rand(-m, m), rand(-m, m)); }
+  drawOcean(c.bg, 0);
+  for (const cl of D.clams) drawClam(cl);
+  for (const j of D.jellies) drawJelly(j);
+  for (const k of D.krill) drawKrill(k);
+  const blink = D.inv > 0 && Math.sin(realT * 30) > 0 ? 0.45 : 1;
+  drawWhale(whale.x, whale.y, whale.faceS, 1, realT * (1 + Math.hypot(whale.vx, whale.vy) / 300), whale.wob, blink);
+  for (const p of D.parts) {
+    const a = clamp(p.life / p.max, 0, 1);
+    if (p.type === 'text') { g.globalAlpha = Math.min(1, a * 2); txt(p.text, p.x, p.y, p.size || 20, p.col, 'center', 900); g.globalAlpha = 1; }
+    else if (p.type === 'ring') { g.strokeStyle = 'rgba(' + p.rgb + ',' + (a * 0.9) + ')'; g.lineWidth = 2 + 4 * a; g.beginPath(); g.arc(p.x, p.y, 8 + p.rmax * (1 - a), 0, 6.29); g.stroke(); }
+    else { g.globalAlpha = a; g.fillStyle = p.col; g.beginPath(); g.arc(p.x, p.y, p.size, 0, 6.29); g.fill(); g.globalAlpha = 1; }
+  }
+  g.restore();
+  // sting: lilac vignette pulse
+  if (D.sting > 0) {
+    const va = D.sting / 0.6, vg = g.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, W * 0.65);
+    vg.addColorStop(0, 'rgba(201,162,255,0)'); vg.addColorStop(1, 'rgba(150,90,230,' + (0.55 * va) + ')');
+    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+  }
+  // HUD
+  const hg = g.createLinearGradient(0, 0, 0, 80); hg.addColorStop(0, 'rgba(4,10,26,0.75)'); hg.addColorStop(1, 'rgba(4,10,26,0)');
+  g.fillStyle = hg; g.fillRect(0, 0, W, 80);
+  txt('DIVE ' + (S.dive + 1) + '/' + DIVES.length, 24, 34, 15, COL.yellow, 'left', 800);
+  txt(c.name.toUpperCase(), 24, 56, 20, COL.cream, 'left', 800);
+  txt('CATCH ' + D.points, W / 2, 40, 30, COL.cream, 'center', 900);
+  const comboOn = D.t - D.lastCatch < 1.1 && D.combo > 1;
+  txt(comboOn ? 'COMBO x' + D.combo : 'chain catches for combos', W / 2, 62, 15, comboOn ? COL.yellow : 'rgba(244,240,230,0.55)', 'center', 700);
+  txt('AIR: ??', W - 80, 40, 20, COL.mint, 'right', 900);
+  txt('no clock', W - 80, 60, 13, 'rgba(244,240,230,0.6)', 'right', 700);
+  muteIcon();
+  // controls hint (always visible, low key)
+  if (touchMode) {
+    const hint = 'Drag to swim  ·  tap SURFACE to come up';
+    g.font = '700 ' + fsz(15) + 'px ' + FONT; const hw = g.measureText(hint).width + 28;
+    g.fillStyle = 'rgba(4,10,26,0.55)'; rr(16, H - 62, hw, 48, 12); g.fill();
+    txt(hint, 30, H - 31, 15, COL.cream, 'left', 700);
+    button('SURFACE', W - 276, H - 112, 252, 88, () => primary(), COL.coral);
+  } else {
+    g.fillStyle = 'rgba(4,10,26,0.55)'; rr(16, H - 54, 392, 40, 12); g.fill();
+    let x = 28; txt('Swim', x, H - 28, 14, COL.cream, 'left', 700); x += 42; x = keycap('Mouse/Touch', x, H - 34); x = keycap('WASD', x, H - 34);
+    txt('Surface', x + 4, H - 28, 14, COL.cream, 'left', 700); x += 64; keycap('SPACE', x, H - 34);
+    button('SURFACE', W - 236, H - 88, 212, 64, () => primary(), COL.coral, 'SPACE');
+  }
+  // theme banner at dive start
+  const bannerT = S.dive === 0 ? 3.6 : 3;
+  if (D.t < bannerT) {
+    const a = D.t < 0.4 ? D.t / 0.4 : 1 - clamp((D.t - (bannerT - 0.8)) / 0.8, 0, 1);
+    g.globalAlpha = a; txt('ONE MINUTE LEFT', W / 2, H / 2 - 120, 64, COL.cream, 'center', 900);
+    txt('The clock is in your head now.', W / 2, H / 2 - 78, 24, COL.mint, 'center', 700);
+    if (S.dive === 0) txt('DIVE 1 OF 3 · CALM SHALLOWS  ·  catch krill, surface as close to 60 s as you dare', W / 2, H / 2 - 46, 17, COL.yellow, 'center', 800);
+    g.globalAlpha = 1;
+  }
+  if (D.stun > 0) txt('STUNG!', whale.x, whale.y - 60, 22, COL.lilac, 'center', 900);
+}
+
+const TL = { x0: 200, x1: 1080, y: 250 };
+const tlX = s => TL.x0 + (TL.x1 - TL.x0) * clamp(s / HARD_STOP, 0, 1);
+function drawReveal() {
+  const r = S.results[S.results.length - 1], c = DIVES[S.dive];
+  drawOcean(c.bg, 0.55);
+  // breaching payoff: a burst of daylight as the whale breaks the surface
+  if (S.stateT < 0.7) {
+    const f = 1 - S.stateT / 0.7, lg = g.createLinearGradient(0, 0, 0, H);
+    lg.addColorStop(0, 'rgba(235,250,255,' + (0.75 * f) + ')'); lg.addColorStop(1, 'rgba(235,250,255,' + (0.15 * f) + ')');
+    g.fillStyle = lg; g.fillRect(0, 0, W, H);
+    const by = lerp(H + 60, 40, ease(S.stateT / 0.55));
+    drawWhale(S.surfX || W / 2, by, 1, 1.3, realT, -0.9, f);
+  }
+  const a = ease(S.stateT * 2.5);
+  g.save(); g.globalAlpha = a;
+  let head, sub;
+  if (r.forced) { head = 'YOUR POD PUSHED YOU UP'; sub = 'You stayed down ' + (r.t - AIR).toFixed(0) + ' s past your air, so your pod pushed you up. The catch is lost.'; }
+  else if (r.over) { head = 'OUT OF AIR!'; sub = 'You came up ' + (r.t - AIR).toFixed(1) + ' s after your air ran out. The catch slipped away.'; }
+  else if (r.t < MIN_VALID) { head = 'SURFACED... EARLY'; sub = 'Under ' + MIN_VALID + ' s earns no breath bonus and is left out of the experiment.'; }
+  else { head = 'SURFACED!'; sub = 'Here is where the hidden clock really was:'; }
+  txt(head, W / 2, 110, 54, r.over ? COL.coral : COL.mint, 'center', 900);
+  txt(sub, W / 2, 150, 20, 'rgba(244,240,230,0.85)', 'center', 600);
+  // timeline
+  g.fillStyle = 'rgba(244,240,230,0.12)'; rr(TL.x0, TL.y - 12, TL.x1 - TL.x0, 24, 12); g.fill();
+  const airGrad = g.createLinearGradient(TL.x0, 0, tlX(AIR), 0); airGrad.addColorStop(0, 'rgba(79,240,185,0.55)'); airGrad.addColorStop(1, 'rgba(79,240,185,0.15)');
+  g.fillStyle = airGrad; rr(TL.x0, TL.y - 12, tlX(AIR) - TL.x0, 24, 12); g.fill();
+  g.fillStyle = 'rgba(255,90,74,0.35)'; rr(tlX(AIR), TL.y - 12, TL.x1 - tlX(AIR), 24, 12); g.fill();
+  for (let s = 0; s <= HARD_STOP; s += 15) { txt(s + 's', tlX(s), TL.y + 40, 14, 'rgba(244,240,230,0.6)', 'center', 700); g.fillStyle = 'rgba(244,240,230,0.35)'; g.fillRect(tlX(s) - 1, TL.y + 14, 2, 8); }
+  g.fillStyle = COL.coral; g.fillRect(tlX(AIR) - 2, TL.y - 34, 4, 68); txt('AIR GONE', tlX(AIR), TL.y - 42, 14, COL.coral, 'center', 900);
+  // ghost markers: where you surfaced on earlier dives, so you can see your inner clock drift
+  S.results.slice(0, -1).forEach(p => {
+    const gx = tlX(p.t); g.fillStyle = p.load === 'storm' ? 'rgba(255,90,74,0.75)' : 'rgba(79,240,185,0.75)';
+    g.fillRect(gx - 1.5, TL.y - 14, 3, 28); txt('D' + p.dive, gx, TL.y - 18, 12, 'rgba(244,240,230,0.7)', 'center', 900);
+  });
+  const anim = clamp((S.stateT - 0.3) / 1.4, 0, 1), cur = r.t * ease(anim);
+  // drumroll: the ticks speed up as the marker slides toward where you surfaced
+  if (anim > 0 && anim < 1 && S.stateT >= S.tickNext) { A.tick(); S.tickNext = S.stateT + lerp(0.12, 0.022, anim); }
+  const mx = tlX(cur);
+  if (anim >= 1 && !S.stamped) {
+    S.stamped = true; const rk = rankOf(r); S.rank = rk; S.rankX = mx > W / 2 ? 300 : W - 300;
+    A.rank(rk.level);
+    const n = rk.level >= 2 ? 46 : rk.level === 1 ? 30 : rk.level === 0 ? 14 : 10;
+    for (let i = 0; i < n; i++) { const an = rand(0, 6.28), sp = rand(0.3, 1) * (rk.level >= 1 ? 340 : 180); S.rparts.push({ type: rk.level >= 1 && i % 3 ? 'spark' : 'bub', x: mx, y: TL.y + 90, vx: Math.cos(an) * sp, vy: Math.sin(an) * sp - 60, life: rand(0.5, 1.1), max: 1.1, col: i % 2 ? rk.col : COL.cream, size: rand(2.5, 5.5) }); }
+    S.rparts.push({ type: 'ring', x: mx, y: TL.y + 90, vx: 0, vy: 0, life: 0.6, max: 0.6, rgb: rk.rgb, rmax: rk.level >= 1 ? 190 : 90 });
+    if (rk.level >= 1) { S.flash = rk.level >= 2 ? 0.45 : 0.28; S.shake = rk.level >= 2 ? 0.3 : 0.18; }
+  }
+  g.fillStyle = COL.cream; g.beginPath(); g.moveTo(mx, TL.y - 16); g.lineTo(mx - 11, TL.y - 34); g.lineTo(mx + 11, TL.y - 34); g.closePath(); g.fill();
+  drawWhale(mx, TL.y + 90, 1, 0.55, realT, 0);
+  txt(cur.toFixed(1) + ' s', mx, TL.y + 150, 30, COL.cream, 'center', 900);
+  if (anim >= 1) {
+    const err = r.t - AIR;
+    txt('Inner-clock error: ' + (err > 0 ? '+' : '') + err.toFixed(1) + ' s  (' + (err > 0 ? 'late' : 'early') + ')', W / 2, 446, 26, Math.abs(err) < 3 ? COL.yellow : COL.cream, 'center', 800);
+    if (S.results.length > 1) {
+      const p = S.results[S.results.length - 2], dd = r.t - p.t;
+      txt('Since dive ' + p.dive + ' (' + (p.load === 'storm' ? 'storm' : 'calm') + ') your minute moved ' + (dd >= 0 ? '+' : '') + dd.toFixed(1) + ' s ' + (dd >= 0 ? 'longer' : 'shorter'), W / 2, 474, 17, 'rgba(244,240,230,0.75)', 'center', 700);
+    }
+    const stats = [
+      ['CATCH', String(r.points)], ['KRILL CAUGHT', r.caught + ' / ' + r.spawned + '  (' + Math.round(r.acc * 100) + '%)'],
+      [r.load === 'storm' ? 'STINGS' : 'PEARLS', String(r.load === 'storm' ? r.hits : r.pearls || 0)], ['BREATH BONUS', 'x' + r.mult.toFixed(2)], ['DIVE SCORE', String(r.score)]];
+    const bw = 196, gap = 12, sx = W / 2 - (stats.length * bw + (stats.length - 1) * gap) / 2;
+    stats.forEach((s, i) => {
+      const x = sx + i * (bw + gap); g.fillStyle = 'rgba(6,14,34,0.7)'; rr(x, 492, bw, 82, 14); g.fill();
+      txt(s[0], x + bw / 2, 518, 13, 'rgba(244,240,230,0.65)', 'center', 800);
+      txt(s[1], x + bw / 2, 555, s[1].length > 12 ? 19 : 26, i === 4 ? COL.yellow : COL.cream, 'center', 900);
+    });
+    if (S.stateT >= REVEAL_READY) button(S.dive < DIVES.length - 1 ? 'NEXT DIVE' : 'SEE YOUR INNER CLOCK', W / 2 - 170, 600, 340, 62, () => primary(), COL.yellow, PRESS());
+  }
+  g.restore();
+  // burst particles from the timeline whale
+  for (const p of S.rparts) {
+    const pa = clamp(p.life / p.max, 0, 1);
+    if (p.type === 'ring') { g.strokeStyle = 'rgba(' + p.rgb + ',' + (pa * 0.9) + ')'; g.lineWidth = 3 + 6 * pa; g.beginPath(); g.arc(p.x, p.y, 10 + p.rmax * (1 - pa), 0, 6.29); g.stroke(); }
+    else if (p.type === 'bub') { g.strokeStyle = 'rgba(220,245,255,' + pa + ')'; g.lineWidth = 1.6; g.beginPath(); g.arc(p.x, p.y, p.size + 2, 0, 6.29); g.stroke(); }
+    else { g.globalAlpha = pa; g.fillStyle = p.col; g.beginPath(); g.arc(p.x, p.y, p.size, 0, 6.29); g.fill(); g.globalAlpha = 1; }
+  }
+  // rank stamp
+  if (S.stamped && S.rank) {
+    const st = S.stateT - 1.7, pop = 1 + 0.9 * Math.pow(1 - clamp(st / 0.22, 0, 1), 2), rk = S.rank;
+    g.save(); g.translate(S.rankX + (S.shake > 0 ? rand(-6, 6) * S.shake / 0.3 : 0), 372); g.rotate(-0.1); g.scale(pop, pop); g.globalAlpha = clamp(st / 0.12, 0, 1);
+    g.font = '900 ' + rk.size + 'px ' + FONT; const sw = g.measureText(rk.text).width + 44;
+    g.fillStyle = 'rgba(6,14,34,0.72)'; rr(-sw / 2, -36, sw, 72, 14); g.fill();
+    g.strokeStyle = rk.col; g.lineWidth = 5; rr(-sw / 2, -36, sw, 72, 14); g.stroke();
+    txt(rk.text, 0, 2, rk.size, rk.col, 'center', 900, 'middle');
+    g.restore();
+  }
+  if (S.flash > 0) { g.fillStyle = 'rgba(255,250,225,' + S.flash + ')'; g.fillRect(0, 0, W, H); }
+}
+// Rank for one dive: PERFECT BREATH within 1 s of the 60 s limit, GREAT within 3 s, SAFE earlier, OUT OF AIR after it.
+function rankOf(r) {
+  if (r.forced || r.over) return { text: 'OUT OF AIR', level: -1, col: COL.coral, rgb: '255,90,74', size: 40 };
+  if (r.t < MIN_VALID) return { text: 'TOO EARLY', level: -1, col: COL.sky, rgb: '143,216,255', size: 40 };
+  const e = AIR - r.t;
+  if (e <= 1) return { text: 'PERFECT BREATH', level: 2, col: COL.yellow, rgb: '255,210,63', size: 44 };
+  if (e <= 3) return { text: 'GREAT!', level: 1, col: COL.mint, rgb: '79,240,185', size: 46 };
+  return { text: 'SAFE', level: 0, col: COL.cream, rgb: '244,240,230', size: 42 };
+}
+
+function analysis() {
+  const R = S.results, mean = (arr, f) => arr.reduce((s, r) => s + f(r), 0) / Math.max(1, arr.length);
+  const calmAll = R.filter(r => r.load === 'calm'), stormAll = R.filter(r => r.load === 'storm');
+  // Only dives surfaced on purpose between 20 and 60 s say anything about the inner clock.
+  const calm = calmAll.filter(validDive), storm = stormAll.filter(validDive), ok = calm.length > 0 && storm.length > 0;
+  const calmT = ok ? mean(calm, r => r.t) : 0, stormT = ok ? storm[0].t : 0;
+  return { ok, calmT, stormT, diff: ok ? stormT - calmT : 0, ratio: ok ? calmT / stormT : 1, excluded: R.filter(r => !validDive(r)),
+    meanErr: mean(R, r => Math.abs(r.t - AIR)), stormAcc: mean(stormAll, r => r.acc), calmAcc: mean(calmAll, r => r.acc) };
+}
+// Clock type from the calm-versus-storm result.
+function clockType(an) {
+  if (!an.ok) return { name: 'UNCALIBRATED', line: 'Needs a calm and a storm dive between 20 and 60 s', col: COL.sky };
+  if (an.diff > 1) return { name: 'TIME-SHRINKER', line: 'The storm shrank your minute: you stayed down longer', col: COL.coral };
+  if (an.diff < -1) return { name: 'PANIC COUNTER', line: 'Under load your clock ran fast: you came up sooner', col: COL.lilac };
+  return { name: 'METRONOME', line: 'Calm and storm within 1 s of each other', col: COL.yellow };
+}
+function shareLine() {
+  const an = analysis(), ct = clockType(an);
+  if (!an.ok) return 'Breathhold: total ' + S.total + ', my inner clock is still ' + ct.name.toLowerCase() + '. Beat my score?';
+  const pct = Math.round(Math.abs(1 - an.ratio) * 100);
+  const how = an.diff > 1 ? 'my inner minute shrank ' + pct + '%' : an.diff < -1 ? 'my inner clock ran ' + pct + '% fast' : 'my inner clock held steady';
+  return 'Breathhold: calm ' + an.calmT.toFixed(1) + ' s, storm ' + an.stormT.toFixed(1) + ' s, ' + how + ' (' + ct.name + '). Beat my clock?';
+}
+function copyResult() {
+  const line = shareLine(); S.copyT = realT;
+  const fallback = () => {
+    let ok = false;
+    try { const ta = document.createElement('textarea'); ta.value = line; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); } catch (e) { ok = false; }
+    S.copyMsg = ok ? 'Copied! Paste your clock in the comments.' : 'Copy was blocked here. Your line: ' + line;
+  };
+  try {
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(line).then(() => { S.copyMsg = 'Copied! Paste your clock in the comments.'; }, fallback);
+    else fallback();
+  } catch (e) { fallback(); }
+}
+function whyOut(r) { return r.forced ? 'pushed up' : r.over ? 'over 60 s' : 'under ' + MIN_VALID + ' s'; }
+function drawReport() {
+  drawOcean(['#14315e', '#0d1b3d', '#060f22'], 0.35);
+  const R = S.results, an = analysis(), a = ease(S.stateT * 2);
+  g.save(); g.globalAlpha = a;
+  txt('YOUR INNER CLOCK', 60, 78, 44, COL.cream, 'left', 900);
+  txt('Does a busy mind lose track of time?', 60, 110, 20, COL.mint, 'left', 700);
+  // left: bars
+  const bx = 60, bw = 560, bt = 150;
+  g.fillStyle = 'rgba(6,14,34,0.7)'; rr(bx - 20, bt - 20, bw + 40, 300, 18); g.fill();
+  const sx = s => bx + 130 + (bw - 150) * clamp(s / HARD_STOP, 0, 1);
+  // the 60 s line sits behind the bars so it never strikes through a time label
+  g.fillStyle = 'rgba(255,210,63,0.8)'; g.fillRect(sx(AIR) - 1.5, bt + 6, 3, 240); txt('60 s', sx(AIR), bt + 2, 13, COL.yellow, 'center', 900);
+  R.forEach((r, i) => {
+    const y = bt + 20 + i * 80, grow = ease((S.stateT - 0.3 - i * 0.25) * 2);
+    txt('Dive ' + r.dive, bx, y + 8, 15, COL.yellow, 'left', 800);
+    txt(r.load === 'storm' ? 'Storm' : 'Calm', bx, y + 30, 18, COL.cream, 'left', 800);
+    g.fillStyle = 'rgba(244,240,230,0.1)'; rr(sx(0), y, sx(HARD_STOP) - sx(0), 34, 8); g.fill();
+    const len = Math.max(16, (sx(r.t) - sx(0)) * grow), ok = validDive(r);
+    if (!ok) { g.fillStyle = '#1d2747'; rr(sx(0), y, len, 34, 8); g.fill(); } // opaque backing so the 60 s line stays hidden
+    g.fillStyle = r.load === 'storm' ? COL.coral : COL.mint; g.globalAlpha = a * (ok ? 1 : 0.45); rr(sx(0), y, len, 34, 8); g.fill(); g.globalAlpha = a;
+    const lab = (r.t * grow).toFixed(1) + ' s', end = sx(0) + len;
+    g.font = '900 ' + fsz(17) + 'px ' + FONT; const lw = g.measureText(lab).width;
+    // inside the bar end when it fits and does not straddle the 60 s line, otherwise just past the bar end
+    if (len > lw + 24 && !(end - 10 - lw < sx(AIR) + 3 && end - 10 > sx(AIR) - 3)) txt(lab, end - 10, y + 24, 17, ok ? COL.navy : COL.cream, 'right', 900);
+    else txt(lab, end + 8, y + 24, 17, COL.cream, 'left', 900);
+    txt('caught ' + Math.round(r.acc * 100) + '% · score ' + r.score + (ok ? '' : ' · not compared (' + whyOut(r) + ')'), sx(0) + 6, y + 54, 13, ok ? 'rgba(244,240,230,0.65)' : 'rgba(255,170,160,0.85)', 'left', 700);
+  });
+  // verdict
+  let v;
+  if (!an.ok) v = 'Not enough valid dives to compare. The experiment needs a calm dive and the storm dive, each surfaced on your own between ' + MIN_VALID + ' and 60 s. Dive again and trust your count.';
+  else if (an.diff > 1) v = 'In the storm you stayed down ' + an.diff.toFixed(1) + ' s longer than in calm water. While the krill had your attention, your inner clock counted only ' + Math.round(an.ratio * 100) + '% of the ticks: time shrank, just as the attentional-gate model predicts.';
+  else if (an.diff < -1) v = 'In the storm you surfaced ' + (-an.diff).toFixed(1) + ' s earlier than in calm water: your clock ran about ' + Math.round((an.ratio - 1) * 100) + '% fast under load. Stress can speed the pacemaker itself (arousal), or you guarded your count on purpose. Either way, the gate did not swallow your minute.';
+  else v = 'Your storm and calm minutes differed by only ' + Math.abs(an.diff).toFixed(1) + ' s. Your clock held steady under load, which is rarer than you might think.';
+  if (an.ok && an.excluded.length) v += ' (Left out: ' + an.excluded.map(r => 'dive ' + r.dive + ', ' + whyOut(r)).join('; ') + '.)';
+  wrap(v, 40, 488, 600, 26, 18, COL.cream, 600);
+  txt('Load check: you caught ' + Math.round(an.calmAcc * 100) + '% of krill in calm water and ' + Math.round(an.stormAcc * 100) + '% in the storm.', 40, 640, 15, 'rgba(244,240,230,0.75)', 'left', 600);
+  txt('Mean error ' + an.meanErr.toFixed(1) + ' s   ·   Total ' + S.total + (S.newBest ? '  (new best!)' : '   ·   Best ' + S.best), 40, 676, 18, COL.yellow, 'left', 800);
+  // right: gate diagram
+  drawGate(690, 130, 550, 360, an);
+  g.restore();
+  // clock type badge, top right
+  const ct = clockType(an), ca = ease((S.stateT - 1.2) * 2.5);
+  if (ca > 0) {
+    g.save(); g.globalAlpha = ca; g.translate(965, 82); const sc = 1 + 0.5 * Math.pow(1 - ca, 2); g.scale(sc, sc);
+    txt('YOUR CLOCK TYPE', -275, -40, 13, 'rgba(244,240,230,0.7)', 'left', 800);
+    txt(ct.name, -275, 0, 38, ct.col, 'left', 900);
+    txt(ct.line, -275, 26, 14, 'rgba(244,240,230,0.8)', 'left', 700);
+    g.restore();
+  }
+  button('DIVE AGAIN', W - 330, 610, 290, 62, () => primary(), COL.yellow, PRESS());
+  button('COPY RESULT', 690, 610, 250, 62, () => copyResult(), COL.mint, touchMode ? null : 'or press C');
+  if (S.copyMsg && realT - S.copyT < 8) wrap(S.copyMsg, 690, 694, 560, 16, 13, COL.mint, 700);
+}
+function drawGate(x, y, w, h, an) {
+  g.fillStyle = 'rgba(6,14,34,0.7)'; rr(x, y, w, h, 18); g.fill();
+  txt('THE ATTENTIONAL GATE', x + 24, y + 36, 18, COL.yellow, 'left', 900);
+  wrap('A pacemaker ticks steadily, but a tick counts only when attention opens the gate. Busy mind, fewer ticks: the minute feels shorter, so you stay down longer.', x + 24, y + 62, w - 48, 20, 14, 'rgba(244,240,230,0.8)', 600);
+  // Storm is drawn relative to calm: the jar that counted more ticks per second is full, the other is scaled down.
+  const r = an.ratio, calmPass = r > 1 ? 1 / r : 1, stormPass = r > 1 ? 1 : r;
+  const stormLabel = !an.ok ? 'Storm (you): needs valid dives' : 'Storm (you): ' + Math.round(r * 100) + '% of calm tick rate';
+  const rows = [{ label: 'Calm (you)', pass: clamp(calmPass, 0.3, 1), pct: 100, col: COL.mint },
+    { label: stormLabel, pass: clamp(stormPass, 0.3, 1), pct: Math.round(r * 100), col: COL.coral }];
+  rows.forEach((row, i) => {
+    const ry = y + 190 + i * 108, px = x + 54, gx = x + 330, jx = x + w - 90;
+    txt(row.label, x + 24, ry - 46, 15, row.col, 'left', 800);
+    // pacemaker
+    const pulse = 0.85 + 0.15 * Math.sin(realT * 10);
+    g.fillStyle = COL.cream; g.beginPath(); g.arc(px, ry, 16 * pulse, 0, 6.29); g.fill(); txt('pacemaker', px, ry + 34, 11, 'rgba(244,240,230,0.6)', 'center', 700);
+    // gate
+    const open = 26 * row.pass;
+    g.fillStyle = row.col; g.fillRect(gx - 5, ry - 40, 10, 40 - open); g.fillRect(gx - 5, ry + open, 10, 40 - open);
+    if (i === 0) txt('gate', gx, ry - 48, 11, 'rgba(244,240,230,0.6)', 'center', 700);
+    // ticks
+    const period = 0.35, n = 8;
+    for (let k = 0; k < n; k++) {
+      const age = ((realT + k * period) % (n * period)) / (n * period);
+      const id = Math.floor((realT + k * period) / (n * period)) * n + k;
+      const blocked = ((id * 9301 + 49297) % 233280) / 233280 > row.pass;
+      let tx = lerp(px + 20, jx - 20, age), ty = ry, al = 1;
+      if (blocked && tx > gx - 12) { tx = gx - 12 - (tx - gx) * 0.3; ty = ry + (age - 0.45) * 60; al = Math.max(0, 1 - (age - 0.45) * 3); }
+      const ga = g.globalAlpha; g.globalAlpha = al * ga; g.fillStyle = COL.yellow; g.beginPath(); g.arc(tx, ty, 4.5, 0, 6.29); g.fill(); g.globalAlpha = ga;
+    }
+    // accumulator jar
+    g.strokeStyle = 'rgba(244,240,230,0.7)'; g.lineWidth = 2.5; rr(jx - 18, ry - 36, 44, 72, 8); g.stroke();
+    const fill = 64 * row.pass; g.fillStyle = row.col; rr(jx - 14, ry + 32 - fill, 36, fill, 5); g.fill();
+    txt(row.pct + '% counted', jx + 4, ry + 54, 13, row.col, 'center', 900);
+  });
+}
+
+/* ------------------------------------------------------------------ loop */
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 1000; last = now;
+  if (dt > 0.25) dt = 0; // tab was hidden or stalled: the dive pauses instead of losing time
+  realT += dt;
+  S.shake = Math.max(0, S.shake - dt); S.flash = Math.max(0, S.flash - dt * 1.4);
+  if (S.rparts.length) updateParts(S.rparts, dt);
+  A.musicTick(S.state !== 'dive');
+  S.stateT += dt;
+  const sim = dt * timeScale;
+  updateAmbient(dt);
+  A.update(S.state === 'dive' ? D.cfg.load : 'calm');
+  if (S.state === 'dive') {
+    let rem = sim; while (rem > 0) { const step = Math.min(rem, 1 / 60); updateDive(step); rem -= step; if (S.state !== 'dive') break; }
+  } else if (S.state === 'brief' || S.state === 'title') {
+    whale.y = 560; whale.vy = 0;
+  }
+  btns = [];
+  g.setTransform(scale * DPR, 0, 0, scale * DPR, 0, 0);
+  g.clearRect(0, 0, W, H);
+  if (S.state === 'title') drawTitle();
+  else if (S.state === 'brief') drawBrief();
+  else if (S.state === 'dive') drawDive();
+  else if (S.state === 'reveal') drawReveal();
+  else if (S.state === 'report') drawReport();
+  if (S.state !== 'dive') muteIcon();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Read-only view of the game for automated testing.
+window.__game = {
+  get state() { return S.state; }, get dive() { return S.dive; }, get t() { return D ? D.t : 0; },
+  get whale() { return { x: whale.x, y: whale.y }; },
+  get krill() { return D ? D.krill.map(k => ({ x: k.x, y: k.y, gold: k.gold })) : []; },
+  get jellies() { return D ? D.jellies.map(j => ({ x: j.x, y: j.y, r: j.r })) : []; },
+  get clams() { return D ? D.clams.filter(c => !c.taken && c.open > 0.6).map(c => ({ x: c.x, y: c.y - 14 })) : []; },
+  get results() { return S.results.slice(); }, get total() { return S.total; }, get stateT() { return S.stateT; },
+  get touchMode() { return touchMode; }, get rotated() { return rotated; }, timeScale,
+  get rank() { return S.rank && S.stamped ? S.rank.text : null; }, get clockType() { return S.state === 'report' ? clockType(analysis()).name : null; },
+  get copyMsg() { return S.copyMsg; }, get shareLine() { return S.state === 'report' ? shareLine() : null; }
+};
+</script>
+</body>
+</html>
